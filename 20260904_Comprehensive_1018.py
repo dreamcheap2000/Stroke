@@ -30,6 +30,8 @@ Author: auto-generated 2026-09-04
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import warnings
 from pathlib import Path
@@ -311,6 +313,8 @@ NON_REDUNDANT_TIER_MODEL_SPECS: dict[str, list[str]] = {
 }
 
 MODEL_SPECS: dict[str, list[str]] = {**BASE_MODEL_SPECS, **NON_REDUNDANT_TIER_MODEL_SPECS}
+BEDSIDE_MODEL = "Model 4: Bedside Mobility Core"
+BEDSIDE_FEATURES = ["Age", "Sex, F0 M1", "BBS1", "Gait_Speed_1_Imputed"]
 RETAINED_MODEL_ORDER = [
     "Model 5: Recovery Trajectory (LOS ≥21 days)",
     "Model 2: Comprehensive Clinical + NIHSS + Functional (with gait speed imputed)",
@@ -451,6 +455,49 @@ def _build_lasso_pipeline(features: list[str]) -> Pipeline:
         ("prep", preprocessor),
         ("model", lasso),
     ])
+
+
+def export_bedside_lasso(base_pipe: Pipeline, output_path: Path) -> None:
+    prep = base_pipe.named_steps["prep"]
+    transformers = prep.transformers_
+    if (len(transformers) != 1 or transformers[0][0] != "num"
+            or list(transformers[0][2]) != BEDSIDE_FEATURES):
+        raise ValueError("BEDSIDE export requires all four features in the original order.")
+
+    numeric = transformers[0][1]
+    imputer = numeric.named_steps["imputer"]
+    scaler = numeric.named_steps["scaler"]
+    model = base_pipe.named_steps["model"]
+    if (not isinstance(imputer, SimpleImputer) or imputer.strategy != "median"
+            or imputer.add_indicator or not isinstance(scaler, StandardScaler)
+            or not scaler.with_mean or not scaler.with_std
+            or not isinstance(model, LassoCV)):
+        raise ValueError("BEDSIDE export requires the original median/scaler/LassoCV pipeline.")
+
+    vectors = [imputer.statistics_, scaler.mean_, scaler.scale_, model.coef_]
+    if (any(np.asarray(v).shape != (len(BEDSIDE_FEATURES),) for v in vectors)
+            or not all(np.isfinite(v).all() for v in vectors)
+            or not np.isfinite(model.intercept_) or np.any(scaler.scale_ <= 0)):
+        raise ValueError("BEDSIDE export requires finite fitted parameters for every feature.")
+
+    artifact = {
+        "schema_version": 1,
+        "model_id": "BEDSIDE",
+        "model_version": "20260904_Comprehensive_1018",
+        "target": "6MWT4",
+        "feature_names": list(transformers[0][2]),
+        "intercept": float(model.intercept_),
+        "coefficients": model.coef_.tolist(),
+        "imputer_medians": imputer.statistics_.tolist(),
+        "scaler_means": scaler.mean_.tolist(),
+        "scaler_scales": scaler.scale_.tolist(),
+        "inference_formula": (
+            "For each feature i in feature_names order, replace missing x_i with "
+            "imputer_medians[i], then z_i = (x_i - scaler_means[i]) / "
+            "scaler_scales[i]. Prediction = intercept + sum(coefficients[i] * z_i)."
+        ),
+    }
+    Path(output_path).write_text(json.dumps(artifact, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def _top_predictors(importance: pd.DataFrame, *, limit: int = 5, positive: bool | None = None) -> pd.DataFrame:
@@ -1751,7 +1798,7 @@ def write_combined_report(
 # MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 
-def main() -> None:
+def main(export_bedside_path: Path | None = None) -> None:
     if not INPUT_XLSX.exists():
         raise FileNotFoundError(f"Missing required input dataset: {INPUT_XLSX.name}")
     print(f"Loading: {INPUT_XLSX.name}")
@@ -1804,6 +1851,9 @@ def main() -> None:
         print(f"  {model_name}")
         print(f"  Candidate: {len(candidate_features)} → In data: {len(valid_features)}")
 
+        if export_bedside_path is not None and model_name == BEDSIDE_MODEL and valid_features != BEDSIDE_FEATURES:
+            raise ValueError("BEDSIDE export requires all four features in the original order.")
+
         if not valid_features:
             print("  !! No valid features – skipping.")
             continue
@@ -1821,6 +1871,8 @@ def main() -> None:
             model_seed=RANDOM_STATE + i,
             model5_restrict=is_t1t2_model,
         )
+        if export_bedside_path is not None and model_name == BEDSIDE_MODEL:
+            export_bedside_lasso(res["base_pipe"], export_bedside_path)
         lasso_results.append(res)
 
         print(
@@ -2036,4 +2088,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--export-bedside", type=Path, default=None, metavar="PATH",
+        help="Opt in to writing the fitted continuous BEDSIDE 6MWT4 model as JSON.",
+    )
+    args = parser.parse_args()
+    main(export_bedside_path=args.export_bedside)
