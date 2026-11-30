@@ -111,3 +111,46 @@ python IPCW_Out_20260919.py 20260826_DeID.xlsx
   - `20260919_Comprehensive_1327.docx`
   - `20260919_Comprehensive_1018.xlsx`
   - `20260919_Comprehensive_1018.docx`
+
+## Optional continuous BEDSIDE model export
+
+`20260904_Comprehensive_1018.py` can optionally export the full-fit Part 1
+Model 4 (BEDSIDE) LASSO for the continuous `6MWT4` target. No model artifact
+is produced by default. To opt in, provide an explicit JSON output path:
+
+```bash
+python 20260904_Comprehensive_1018.py --export-bedside /path/to/bedside-model.json
+```
+
+This runs the existing full analysis and its existing report/workbook outputs;
+it is not an inference-only command. Use only an authorized environment and
+keep patient-level inputs and outputs out of the PR. The JSON contains only
+model metadata and fitted parameters, not patient rows or predictions. The
+model version identifies the source analysis, not a separately validated model
+release or a unique training run. No automatic retraining or model release is
+provided.
+
+The JSON arrays follow the exact fitted order: `Age`, `Sex, F0 M1` (female 0,
+male 1), `BBS1`, and `Gait_Speed_1_Imputed`. For each numeric input, replace
+missing values with the corresponding `imputer_medians` entry, subtract the
+corresponding `scaler_means` entry, divide by the corresponding
+`scaler_scales` entry, multiply by the corresponding `coefficients` entry, and
+sum these products with `intercept`. This reproduces the full-fit pipeline,
+not the bootstrap mean coefficients, IPCW regression, or scenario classifiers.
+Export fails if the complete feature set or valid fitted parameters are absent.
+
+Inputs must be available at admission and match the original feature definitions
+and coding. In particular, `Gait_Speed_1_Imputed` is an upstream derived field;
+its derivation is not part of this export, and substituting raw gait speed
+without verifying equivalence is not supported. The exported median imputation
+handles missing values at the model input boundary. Internal cross-validation
+is not external validation; independent validation is needed before clinical
+deployment. The Best/Worst scenario classifiers are not observed-outcome
+validation.
+
+Run the focused tests using only synthetic inputs and fitted objects (with
+NumPy, pandas, scikit-learn and python-docx installed):
+
+```bash
+python -m unittest -v test_bedside_export
+```
